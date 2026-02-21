@@ -1,23 +1,49 @@
 # Event pipeline: FastAPI → Kafka → Worker → Postgres
 
-Minimal local E2E pipeline. API and worker run on the host (macOS); Kafka and Postgres run in Docker.
+Minimal E2E pipeline (microservices): **API** and **Worker** can run on the host or in Docker.
 
 **Definition of done:** FastAPI `POST /emit` → Kafka topic `events` → Worker consumes → inserts into `events_raw` → verify rows in Postgres.
 
 ---
 
-## Copy-paste: run everything
+## Option A: Run with Docker (API + Worker in containers)
 
-Run these in order (from project root). Use the same database name as your Postgres container; this example uses `mydb` (change to `postgres` if your container uses that).
+From project root:
 
 ```bash
-# 1) Start Docker Compose (if not already running)
+# 1) Build and start the full stack (Postgres, Kafka, API, Worker, + db-init)
+docker compose up -d --build
+
+# 2) Create Kafka topic "events" (one-time)
+docker exec kafka kafka-topics --create --topic events --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+
+# 3) Test: emit an event
+curl -s -X POST http://localhost:8000/emit \
+  -H "Content-Type: application/json" \
+  -d '{"event_type": "user_signup", "payload": {"user_id": "123", "email": "a@b.com"}}'
+
+# 4) Verify row in Postgres
+docker exec -it postgres psql -U postgres -d mydb -c "SELECT * FROM events_raw ORDER BY id DESC LIMIT 5;"
+```
+
+- **API:** http://localhost:8000 (health: http://localhost:8000/health)  
+- **Worker:** runs in background; no port.  
+- **db-init** applies `database/schema.sql` once so `events_raw` exists before the worker starts.
+
+---
+
+## Option B: Run API + Worker on host (macOS)
+
+Run these in order (from project root). Start Docker for Kafka + Postgres only; run API and worker locally.
+
+```bash
+# 1) Start Docker (infra only; or use full stack from Option A and skip starting api/worker locally)
 docker compose up -d
 
 # 2) Create Kafka topic "events"
 docker exec kafka kafka-topics --create --topic events --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
 
-# 3) Create table events_raw (this project's compose uses database "mydb")
+# 3) Create table events_raw (if not using db-init)
 docker exec -i postgres psql -U postgres -d mydb -f - < database/schema.sql
 
 # 4) Venv + install deps
@@ -41,7 +67,7 @@ curl -s -X POST http://localhost:8000/emit \
 docker exec -it postgres psql -U postgres -d mydb -c "SELECT * FROM events_raw ORDER BY id DESC LIMIT 5;"
 ```
 
-Expected: step 7 returns `{"status":"ok","event_id":"<uuid>"}`; step 8 shows one row with that `event_id`, `event_type`, `payload`, `created_at`.
+Expected: step 7 returns `{"status":"ok","event_id":"<uuid>"}`; step 8 shows one row.
 
 ---
 
@@ -92,10 +118,13 @@ If the API or worker cannot connect to Kafka (e.g. "NoBrokersAvailable" or timeo
 services/
   api/
     main.py          # FastAPI, POST /emit → Kafka
+    Dockerfile
   worker/
     worker.py        # Kafka consumer → Postgres
+    Dockerfile
 database/
   schema.sql         # events_raw table
+docker-compose.yml   # Postgres, Kafka, api, worker, db-init, ...
 requirements.txt
 README.md
 ```

@@ -80,6 +80,71 @@ services:
     networks:
       - data-network
 
+  # Apply DB schema (one-off; run once after postgres is up)
+  db-init:
+    image: postgres:15-alpine
+    container_name: db-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./database/schema.sql:/schema.sql:ro
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: mydb
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    command: ["psql", "-f", "/schema.sql"]
+    networks:
+      - data-network
+    restart: "no"
+
+  # Event API (FastAPI → Kafka)
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: api
+    ports:
+      - "8000:8000"
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: events
+    networks:
+      - data-network
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Event Worker (Kafka → Postgres)
+  worker:
+    build:
+      context: .
+      dockerfile: services/worker/Dockerfile
+    container_name: worker
+    depends_on:
+      - kafka
+      - postgres
+      - db-init
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: events
+      KAFKA_GROUP: events-worker
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: mydb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    networks:
+      - data-network
+    restart: unless-stopped
+
   # Redis
   redis:
     image: redis:7-alpine
