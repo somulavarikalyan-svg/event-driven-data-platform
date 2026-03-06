@@ -11,6 +11,9 @@ Minimal E2E pipeline (microservices): **API** and **Worker** can run on the host
 From project root:
 
 ```bash
+# 0) Configure env vars (recommended)
+cp .env.example .env
+
 # 1) Build and start the full stack (Postgres, Kafka, API, Worker, + db-init)
 docker compose up -d --build
 
@@ -20,6 +23,7 @@ docker exec kafka kafka-topics --create --topic events --bootstrap-server localh
 # 3) Test: emit an event
 curl -s -X POST http://localhost:8000/emit \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: $API_KEY" \
   -d '{"event_type": "user_signup", "payload": {"user_id": "123", "email": "a@b.com"}}'
 
 # 4) Verify row in Postgres
@@ -78,6 +82,9 @@ Expected: step 7 returns `{"status":"ok","event_id":"<uuid>"}`; step 8 shows one
 | `KAFKA_BOOTSTRAP` | `localhost:9092` | API, Worker |
 | `KAFKA_TOPIC` | `events` | API, Worker |
 | `KAFKA_GROUP` | `events-worker` | Worker |
+| `API_KEY` | empty (disabled) | API (`/emit` auth) |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | API |
+| `RATE_LIMIT_MAX_REQUESTS` | `120` | API |
 | `POSTGRES_HOST` | `localhost` | Worker |
 | `POSTGRES_PORT` | `5432` | Worker |
 | `POSTGRES_DB` | `postgres` | Worker |

@@ -16,6 +16,11 @@ class DummyProducer:
 
 
 def test_emit_success_with_request_id(monkeypatch):
+    api_main.API_KEY = None
+    api_main.RATE_LIMIT_WINDOW_SECONDS = 60
+    api_main.RATE_LIMIT_MAX_REQUESTS = 120
+    api_main._rate_limit_store.clear()
+
     producer = DummyProducer()
     monkeypatch.setattr(api_main, "get_producer", lambda: producer)
 
@@ -36,6 +41,9 @@ def test_emit_success_with_request_id(monkeypatch):
 
 
 def test_emit_rejects_unknown_fields():
+    api_main.API_KEY = None
+    api_main._rate_limit_store.clear()
+
     client = TestClient(app)
     response = client.post(
         "/emit",
@@ -47,3 +55,54 @@ def test_emit_rejects_unknown_fields():
     )
 
     assert response.status_code == 422
+
+
+def test_emit_requires_api_key(monkeypatch):
+    api_main.API_KEY = "secret"
+    api_main.RATE_LIMIT_WINDOW_SECONDS = 60
+    api_main.RATE_LIMIT_MAX_REQUESTS = 120
+    api_main._rate_limit_store.clear()
+
+    producer = DummyProducer()
+    monkeypatch.setattr(api_main, "get_producer", lambda: producer)
+
+    client = TestClient(app)
+    unauthorized = client.post(
+        "/emit",
+        json={"event_type": "user_signup", "payload": {"user_id": "123"}},
+    )
+    assert unauthorized.status_code == 401
+
+    authorized = client.post(
+        "/emit",
+        json={"event_type": "user_signup", "payload": {"user_id": "123"}},
+        headers={"X-API-Key": "secret"},
+    )
+    assert authorized.status_code == 200
+
+    api_main.API_KEY = None
+
+
+def test_emit_rate_limited(monkeypatch):
+    api_main.API_KEY = None
+    api_main.RATE_LIMIT_WINDOW_SECONDS = 60
+    api_main.RATE_LIMIT_MAX_REQUESTS = 1
+    api_main._rate_limit_store.clear()
+
+    producer = DummyProducer()
+    monkeypatch.setattr(api_main, "get_producer", lambda: producer)
+
+    client = TestClient(app)
+    first = client.post(
+        "/emit",
+        json={"event_type": "user_signup", "payload": {"user_id": "123"}},
+    )
+    second = client.post(
+        "/emit",
+        json={"event_type": "user_signup", "payload": {"user_id": "124"}},
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+    api_main.RATE_LIMIT_MAX_REQUESTS = 120
