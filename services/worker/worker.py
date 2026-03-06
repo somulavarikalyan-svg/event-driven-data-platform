@@ -48,17 +48,23 @@ def process_message(raw_value: bytes) -> dict | None:
         return None
 
 
-def insert_event(conn, event_id: str, event_type: str, payload: dict, created_at: str):
+def insert_event(conn, event_id: str, event_type: str, payload: dict, created_at: str) -> bool:
     with conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO events_raw (event_id, event_type, payload, created_at)
             VALUES (%s, %s, %s, %s::timestamptz)
+            ON CONFLICT (event_id) DO NOTHING
             """,
             (event_id, event_type, Jsonb(payload), created_at),
         )
+        inserted = cur.rowcount == 1
     conn.commit()
-    logger.info("Inserted event_id=%s event_type=%s", event_id, event_type)
+    if inserted:
+        logger.info("Inserted event_id=%s event_type=%s", event_id, event_type)
+    else:
+        logger.info("Skipped duplicate event_id=%s", event_id)
+    return inserted
 
 
 def main():
@@ -77,7 +83,7 @@ def main():
                 bootstrap_servers=KAFKA_BOOTSTRAP.split(","),
                 group_id=KAFKA_GROUP,
                 auto_offset_reset="earliest",
-                enable_auto_commit=True,
+                enable_auto_commit=False,
             )
             logger.info("Connected to Kafka on attempt %s", attempt)
             break
@@ -89,6 +95,7 @@ def main():
     if consumer is None:
         sys.exit(1)
 
+    conn = None
     for message in consumer:
         payload = process_message(message.value)
         if payload is None:
@@ -106,13 +113,17 @@ def main():
             pl = {}
 
         try:
-            conn = get_pg_conn()
-            try:
-                insert_event(conn, event_id, event_type, pl, created_at)
-            finally:
+            if conn is None or conn.closed:
+                conn = get_pg_conn()
+            insert_event(conn, event_id, event_type, pl, created_at)
+            consumer.commit()
+        except psycopg.Error:
+            if conn is not None and not conn.closed:
                 conn.close()
-        except Exception as e:
-            logger.exception("DB insert failed for event_id=%s: %s", event_id, e)
+                conn = None
+            logger.exception("DB insert failed for event_id=%s", event_id)
+        except KafkaError:
+            logger.exception("Kafka commit failed for event_id=%s", event_id)
 
 
 if __name__ == "__main__":

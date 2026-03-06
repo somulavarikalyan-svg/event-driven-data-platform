@@ -6,3 +6,6 @@ CREATE TABLE IF NOT EXISTS events_raw (
     payload JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS events_raw_event_id_uniq
+ON events_raw (event_id);
