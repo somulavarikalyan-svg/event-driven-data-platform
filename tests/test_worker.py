@@ -1,4 +1,4 @@
-import services.worker.worker as worker
+from services.worker.common import EventRepository, process_message
 
 
 class FakeCursor:
@@ -29,13 +29,13 @@ class FakeConn:
 
 
 def test_process_message_invalid_json_returns_none():
-    assert worker.process_message(b"not-json") is None
+    assert process_message(b"not-json") is None
 
 
 def test_insert_event_reports_inserted_true():
     conn = FakeConn(rowcount=1)
-    inserted = worker.insert_event(
-        conn,
+    repo = EventRepository(lambda: conn)
+    inserted = repo.insert_event(
         event_id="evt-1",
         event_type="signup",
         payload={"a": 1},
@@ -47,8 +47,8 @@ def test_insert_event_reports_inserted_true():
 
 def test_insert_event_reports_inserted_false_for_duplicate():
     conn = FakeConn(rowcount=0)
-    inserted = worker.insert_event(
-        conn,
+    repo = EventRepository(lambda: conn)
+    inserted = repo.insert_event(
         event_id="evt-1",
         event_type="signup",
         payload={"a": 1},

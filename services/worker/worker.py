@@ -1,29 +1,49 @@
-"""
-Worker: consumes from Kafka topic "events" and inserts into Postgres events_raw.
-Run from project root: python -m services.worker.worker
-Or from services/worker: python worker.py
-"""
-import json
+"""Primary Kafka consumer that writes events to Postgres and routes failures to retry/DLQ."""
 import logging
 import os
 import sys
 import time
+from functools import lru_cache
 
-from kafka import KafkaConsumer
+import structlog
 from kafka.errors import KafkaError
 import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+from services.worker.common import (
+    EventRepository,
+    KafkaConsumerFactory,
+    KafkaProducerFactory,
+    PostgresConnectionFactory,
+    build_retry_payload,
+    calculate_next_retry_at,
+    process_message,
 )
-logger = logging.getLogger(__name__)
+
+structlog.configure(
+    processors=[
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.JSONRenderer(),
+    ],
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    wrapper_class=structlog.stdlib.BoundLogger,
+    cache_logger_on_first_use=True,
+)
+logger = structlog.get_logger("services.worker")
+logging.basicConfig(
+    stream=sys.stdout,
+    level=logging.INFO,
+    format="%(message)s",
+)
 
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
 KAFKA_GROUP = os.getenv("KAFKA_GROUP", "events-worker")
+KAFKA_RETRY_TOPIC = os.getenv("KAFKA_RETRY_TOPIC", "transactions.retry")
+KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "transactions.dlq")
+RETRY_LIMIT = int(os.getenv("RETRY_LIMIT", "3"))
+RETRY_DELAY_BASE_SECONDS = float(os.getenv("RETRY_DELAY_BASE_SECONDS", "5"))
 
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "localhost")
 POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
@@ -32,98 +52,134 @@ POSTGRES_USER = os.getenv("POSTGRES_USER", "postgres")
 POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "postgres")
 
 
-def get_pg_conn():
-    return psycopg.connect(
-        f"host={POSTGRES_HOST} port={POSTGRES_PORT} dbname={POSTGRES_DB} user={POSTGRES_USER} password={POSTGRES_PASSWORD}",
-        row_factory=dict_row,
+@lru_cache(maxsize=1)
+def get_kafka_consumer_factory() -> KafkaConsumerFactory:
+    return KafkaConsumerFactory(KAFKA_BOOTSTRAP, KAFKA_TOPIC, KAFKA_GROUP)
+
+
+def create_kafka_consumer(factory: KafkaConsumerFactory | None = None):
+    return (factory or get_kafka_consumer_factory()).create()
+
+
+@lru_cache(maxsize=1)
+def get_postgres_connection_factory() -> PostgresConnectionFactory:
+    return PostgresConnectionFactory(
+        POSTGRES_HOST,
+        POSTGRES_PORT,
+        POSTGRES_DB,
+        POSTGRES_USER,
+        POSTGRES_PASSWORD,
     )
 
 
-def process_message(raw_value: bytes) -> dict | None:
-    """Parse JSON safely. Returns None on failure."""
-    try:
-        return json.loads(raw_value.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        logger.warning("Invalid JSON: %s", e)
-        return None
+@lru_cache(maxsize=1)
+def get_kafka_producer_factory() -> KafkaProducerFactory:
+    return KafkaProducerFactory(KAFKA_BOOTSTRAP)
 
 
-def insert_event(conn, event_id: str, event_type: str, payload: dict, created_at: str) -> bool:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO events_raw (event_id, event_type, payload, created_at)
-            VALUES (%s, %s, %s, %s::timestamptz)
-            ON CONFLICT (event_id) DO NOTHING
-            """,
-            (event_id, event_type, Jsonb(payload), created_at),
-        )
-        inserted = cur.rowcount == 1
-    conn.commit()
-    if inserted:
-        logger.info("Inserted event_id=%s event_type=%s", event_id, event_type)
-    else:
-        logger.info("Skipped duplicate event_id=%s", event_id)
-    return inserted
+def get_kafka_producer(factory: KafkaProducerFactory | None = None):
+    return (factory or get_kafka_producer_factory()).get()
+
+
+def publish_failure(
+    producer,
+    event: dict,
+    error_type: str,
+    failed_topic: str,
+):
+    next_retry = event.get("retry_count", 0) + 1
+    next_retry_at = calculate_next_retry_at(next_retry, RETRY_DELAY_BASE_SECONDS)
+    target_topic = KAFKA_DLQ_TOPIC if next_retry > RETRY_LIMIT else KAFKA_RETRY_TOPIC
+    payload = build_retry_payload(
+        event,
+        next_retry,
+        error_type,
+        event.get("original_topic", failed_topic),
+        failed_topic,
+        next_retry_at,
+    )
+    producer.send(target_topic, value=payload)
+    return target_topic, next_retry, next_retry_at
 
 
 def main():
     logger.info(
-        "Starting worker bootstrap=%s topic=%s group=%s",
-        KAFKA_BOOTSTRAP,
-        KAFKA_TOPIC,
-        KAFKA_GROUP,
+        "starting_worker",
+        bootstrap=KAFKA_BOOTSTRAP,
+        topic=KAFKA_TOPIC,
+        group=KAFKA_GROUP,
     )
 
     consumer = None
     for attempt in range(1, 4):
         try:
-            consumer = KafkaConsumer(
-                KAFKA_TOPIC,
-                bootstrap_servers=KAFKA_BOOTSTRAP.split(","),
-                group_id=KAFKA_GROUP,
-                auto_offset_reset="earliest",
-                enable_auto_commit=False,
-            )
-            logger.info("Connected to Kafka on attempt %s", attempt)
+            consumer = create_kafka_consumer()
+            logger.info("kafka_connected", attempt=attempt)
             break
-        except KafkaError as e:
-            logger.error("Kafka consumer failed (attempt %s/3): %s", attempt, e)
+        except KafkaError as err:
+            logger.error("kafka_connection_failed", attempt=attempt, detail=str(err))
             if attempt == 3:
                 sys.exit(1)
             time.sleep(5)
     if consumer is None:
         sys.exit(1)
 
-    conn = None
+    repository = EventRepository(get_postgres_connection_factory().connect)
+    producer = get_kafka_producer()
+
     for message in consumer:
         payload = process_message(message.value)
         if payload is None:
+            logger.warning("invalid_json", topic=message.topic, partition=message.partition, offset=message.offset)
+            consumer.commit()
             continue
 
         event_id = payload.get("event_id")
         event_type = payload.get("event_type")
-        pl = payload.get("payload")
         created_at = payload.get("created_at")
+        pl = payload.get("payload") or {}
 
         if not all([event_id, event_type, created_at]):
-            logger.warning("Missing required fields in message, skipping")
+            logger.warning(
+                "missing_fields",
+                topic=message.topic,
+                partition=message.partition,
+                offset=message.offset,
+            )
+            consumer.commit()
             continue
-        if pl is None:
-            pl = {}
+
+        event_logger = logger.bind(
+            event_id=event_id,
+            event_type=event_type,
+            topic=message.topic,
+            partition=message.partition,
+            offset=message.offset,
+            retry_count=payload.get("retry_count", 0),
+        )
 
         try:
-            if conn is None or conn.closed:
-                conn = get_pg_conn()
-            insert_event(conn, event_id, event_type, pl, created_at)
+            inserted = repository.insert_event(event_id, event_type, pl, created_at)
+            status = "inserted" if inserted else "duplicate"
+            event_logger.info("event_processed", status=status)
             consumer.commit()
-        except psycopg.Error:
-            if conn is not None and not conn.closed:
-                conn.close()
-                conn = None
-            logger.exception("DB insert failed for event_id=%s", event_id)
-        except KafkaError:
-            logger.exception("Kafka commit failed for event_id=%s", event_id)
+        except (psycopg.Error, KafkaError) as err:
+            repository.reset_connection()
+            target_topic, next_retry, next_retry_at = publish_failure(
+                producer,
+                payload,
+                type(err).__name__,
+                message.topic,
+            )
+            event_logger.error(
+                "event_retry_enqueued",
+                status="dlq" if next_retry > RETRY_LIMIT else "retry",
+                target_topic=target_topic,
+                retry_count=next_retry,
+                error_type=type(err).__name__,
+                next_retry_at=next_retry_at,
+            )
+            consumer.commit()
 
 
 if __name__ == "__main__":

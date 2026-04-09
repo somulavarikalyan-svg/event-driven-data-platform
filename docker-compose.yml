@@ -148,6 +148,43 @@ services:
       - data-network
     restart: unless-stopped
 
+  retry_consumer:
+    build:
+      context: .
+      dockerfile: services/worker/Dockerfile
+    container_name: retry-consumer
+    depends_on:
+      - kafka
+      - postgres
+    command: ["python", "-m", "services.worker.retry_consumer"]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: events
+      KAFKA_RETRY_TOPIC: transactions.retry
+      KAFKA_DLQ_TOPIC: transactions.dlq
+      KAFKA_GROUP: transactions-retry-group
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-mydb}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      RETRY_LIMIT: ${RETRY_LIMIT:-3}
+      RETRY_DELAY_BASE_SECONDS: ${RETRY_DELAY_BASE_SECONDS:-5}
+    networks:
+      - data-network
+    restart: unless-stopped
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: services/tests/Dockerfile
+    depends_on:
+      - kafka
+      - postgres
+    networks:
+      - data-network
+    command: ["python", "-m", "pytest", "tests/test_api.py", "tests/test_worker.py"]
+
   # Redis
   redis:
     image: redis:7-alpine

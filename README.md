@@ -34,6 +34,12 @@ docker exec -it postgres psql -U postgres -d mydb -c "SELECT * FROM events_raw O
 - **Worker:** runs in background; no port.  
 - **db-init** applies `database/schema.sql` once so `events_raw` exists before the worker starts.
 
+## Kafka retry/DLQ pipeline
+
+The worker now publishes failed insert attempts to `transactions.retry` (with `retry_count`, `error_type`, `original_topic`, `next_retry_at`, etc.) and calculates exponential backoff (`next_retry = min( RETRY_DELAY_BASE_SECONDS * 2^(retry-1), ...)`). A standalone `services.worker.retry_consumer` reads the retry topic, waits until `next_retry_at` is reached (without busy looping), and either retries the insert or demotes to `transactions.dlq` after three attempts. Run `python -m services.worker.retry_consumer` alongside the main worker and ensure `transactions.retry` and `transactions.dlq` exist in Kafka; monitor the retry-attempt logs for timing/aging of each envelope.
+
+Structured logging is enabled via `structlog`, so all services emit JSON-friendly records (`event_id`, `request_id`, etc.) to make tracing and observability easier when you add Prometheus/Grafana drivers later.
+
 ---
 
 ## Option B: Run API + Worker on host (macOS)

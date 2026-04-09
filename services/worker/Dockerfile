@@ -5,6 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY services/worker/worker.py ./worker.py
+COPY services ./services
 
-CMD ["python", "worker.py"]
+ENV PYTHONPATH=/app
+CMD ["python", "-m", "services.worker.worker"]
