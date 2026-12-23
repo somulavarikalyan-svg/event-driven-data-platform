@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # PostgreSQL Database
   postgres:
@@ -30,6 +28,9 @@ services:
       ZOOKEEPER_TICK_TIME: 2000
     ports:
       - "2181:2181"
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
     networks:
       - data-network
     healthcheck:
@@ -183,7 +184,7 @@ services:
       - postgres
     networks:
       - data-network
-    command: ["python", "-m", "pytest", "tests/test_api.py", "tests/test_worker.py"]
+    command: ["python", "-m", "pytest", "tests"]
 
   # Redis
   redis:
@@ -261,6 +262,8 @@ services:
 volumes:
   postgres_data:
   kafka_data:
+  zookeeper_data:
+  zookeeper_log:
   redis_data:
   redisinsight_data:
   prometheus_data:

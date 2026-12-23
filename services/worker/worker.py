@@ -16,7 +16,9 @@ from services.worker.common import (
     PostgresConnectionFactory,
     build_retry_payload,
     calculate_next_retry_at,
-    process_message,
+    parse_message,
+    quarantine_message,
+    validate_event,
 )
 
 structlog.configure(
@@ -98,7 +100,7 @@ def publish_failure(
         failed_topic,
         next_retry_at,
     )
-    producer.send(target_topic, value=payload)
+    producer.send(target_topic, value=payload).get()
     return target_topic, next_retry, next_retry_at
 
 
@@ -128,26 +130,25 @@ def main():
     producer = get_kafka_producer()
 
     for message in consumer:
-        payload = process_message(message.value)
-        if payload is None:
-            logger.warning("invalid_json", topic=message.topic, partition=message.partition, offset=message.offset)
-            consumer.commit()
-            continue
-
-        event_id = payload.get("event_id")
-        event_type = payload.get("event_type")
-        created_at = payload.get("created_at")
-        pl = payload.get("payload") or {}
-
-        if not all([event_id, event_type, created_at]):
+        payload, reason_code = parse_message(message.value)
+        if reason_code is None:
+            reason_code = validate_event(payload)
+        if reason_code is not None:
+            quarantine_message(producer, KAFKA_DLQ_TOPIC, message, reason_code)
             logger.warning(
-                "missing_fields",
+                "event_quarantined",
+                reason_code=reason_code,
                 topic=message.topic,
                 partition=message.partition,
                 offset=message.offset,
             )
             consumer.commit()
             continue
+
+        event_id = payload["event_id"]
+        event_type = payload["event_type"]
+        created_at = payload["created_at"]
+        pl = payload["payload"]
 
         event_logger = logger.bind(
             event_id=event_id,
