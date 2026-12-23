@@ -1,4 +1,49 @@
+import pytest
+
+from services.worker import common
 from services.worker.common import EventRepository, process_message
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        "space password",
+        "single'quote",
+        'double"quote',
+        r"back\slash",
+        "equals=sign",
+        "special !@#$%^&*()[]{};:,.?<>",
+    ],
+)
+def test_postgres_connection_factory_passes_credentials_as_keywords(
+    monkeypatch, caplog, password
+):
+    connection = object()
+    connect_args = {}
+
+    def fake_connect(**kwargs):
+        connect_args.update(kwargs)
+        return connection
+
+    monkeypatch.setattr(common.psycopg, "connect", fake_connect)
+    factory = common.PostgresConnectionFactory(
+        host="db.example",
+        port="5432",
+        db="events",
+        user="event_user",
+        password=password,
+    )
+
+    assert factory.connect() is connection
+    assert connect_args == {
+        "host": "db.example",
+        "port": "5432",
+        "dbname": "events",
+        "user": "event_user",
+        "password": password,
+        "row_factory": common.dict_row,
+    }
+    assert password not in caplog.text
 
 
 class FakeCursor:

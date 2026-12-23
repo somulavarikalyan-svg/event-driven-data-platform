@@ -18,7 +18,9 @@ from services.worker.common import (
     PostgresConnectionFactory,
     build_retry_payload,
     calculate_next_retry_at,
-    process_message,
+    parse_message,
+    quarantine_message,
+    validate_event,
 )
 
 structlog.configure(
@@ -124,23 +126,29 @@ def main():
     producer = get_kafka_producer()
 
     for message in consumer:
-        payload = process_message(message.value)
-        if payload is None:
-            logger.warning("retry_invalid_json", topic=message.topic, partition=message.partition, offset=message.offset)
+        payload, reason_code = parse_message(message.value)
+        if reason_code is None:
+            reason_code = validate_event(payload, retry_message=True)
+        if reason_code is not None:
+            quarantine_message(producer, KAFKA_DLQ_TOPIC, message, reason_code)
+            logger.warning(
+                "retry_event_quarantined",
+                reason_code=reason_code,
+                topic=message.topic,
+                partition=message.partition,
+                offset=message.offset,
+            )
             consumer.commit()
             continue
 
-        event_id = payload.get("event_id")
-        event_type = payload.get("event_type")
-        created_at = payload.get("created_at")
-        pl = payload.get("payload") or {}
+        event_id = payload["event_id"]
+        event_type = payload["event_type"]
+        created_at = payload["created_at"]
+        pl = payload["payload"]
         next_retry_at_raw = payload.get("next_retry_at")
 
         if next_retry_at_raw:
-            try:
-                ready_at = datetime.fromisoformat(next_retry_at_raw)
-            except ValueError:
-                ready_at = datetime.now(timezone.utc)
+            ready_at = datetime.fromisoformat(next_retry_at_raw)
         else:
             ready_at = datetime.now(timezone.utc)
 
