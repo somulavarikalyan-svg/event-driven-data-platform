@@ -94,7 +94,7 @@ def schedule_retry_or_dlq(producer, event: dict, error_type: str):
         KAFKA_RETRY_TOPIC,
         next_retry_at,
     )
-    producer.send(target_topic, value=payload)
+    producer.send(target_topic, value=payload).get()
     return target_topic, next_retry, next_retry_at
 
 

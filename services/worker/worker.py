@@ -98,7 +98,7 @@ def publish_failure(
         failed_topic,
         next_retry_at,
     )
-    producer.send(target_topic, value=payload)
+    producer.send(target_topic, value=payload).get()
     return target_topic, next_retry, next_retry_at
 
 
