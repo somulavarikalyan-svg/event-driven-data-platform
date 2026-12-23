@@ -9,4 +9,4 @@ COPY . .
 
 ENV PYTHONPATH=/app
 
-CMD ["python", "-m", "pytest", "tests/test_api.py", "tests/test_worker.py"]
+CMD ["python", "-m", "pytest", "tests"]
