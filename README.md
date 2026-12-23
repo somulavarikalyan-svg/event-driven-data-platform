@@ -1,143 +1,206 @@
-# Event pipeline: FastAPI → Kafka → Worker → Postgres
+# EventOps AI
 
-Minimal E2E pipeline (microservices): **API** and **Worker** can run on the host or in Docker.
+**Event-driven operations platform — backend reliability foundation.**
 
-**Definition of done:** FastAPI `POST /emit` → Kafka topic `events` → Worker consumes → inserts into `events_raw` → verify rows in Postgres.
+EventOps AI is being developed as a multi-tenant event operations SaaS. The current repository implements the backend ingestion and processing foundation; the organization model, tenant isolation, web dashboard, and AI copilot are **planned, not yet implemented**.
 
----
+> **Status:** EOP-005 backend reliability improvements are under review in [draft PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1). This is a development environment, **not a production-ready multi-tenant service**.
 
-## Option A: Run with Docker (API + Worker in containers)
+## What works today
 
-From project root:
+- **HTTP ingestion:** FastAPI `POST /emit` validates an event and publishes it to Kafka, assigning an `event_id`, timestamp, and request ID.
+- **Event persistence:** A Kafka worker inserts events into PostgreSQL's `events_raw` table. A unique `event_id` constraint prevents duplicate rows when messages are reprocessed.
+- **Failure recovery:** Failed database writes are published to `transactions.retry`, with retry metadata and exponential backoff. A separate retry consumer retries processing and sends exhausted events to `transactions.dlq`.
+- **Poison-message quarantine:** Invalid JSON, unexpected event shapes, and invalid event fields are routed to the DLQ with a reason code and bounded original-payload representation (at most 4 KiB before base64 encoding).
+- **Kafka offset safety:** Retry/DLQ/quarantine publication waits for producer completion before the source consumer commits its offset.
+- **Local operations:** Docker Compose includes Kafka, ZooKeeper, PostgreSQL, API/worker services, Kafka UI, Redis, Prometheus, and Grafana.
+- **Tests and CI:** pytest tests cover API behavior, idempotency, retry/DLQ processing, publish acknowledgements, quarantine, and credential handling. GitHub Actions runs tests and builds API/worker images.
 
-```bash
-# 0) Configure env vars (recommended)
-cp .env.example .env
+### Event flow
 
-# 1) Build and start the full stack (Postgres, Kafka, API, Worker, + db-init)
-docker compose up -d --build
-
-# 2) Create Kafka topic "events" (one-time)
-docker exec kafka kafka-topics --create --topic events --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
-
-# 3) Test: emit an event
-curl -s -X POST http://localhost:8000/emit \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: $API_KEY" \
-  -d '{"event_type": "user_signup", "payload": {"user_id": "123", "email": "a@b.com"}}'
-
-# 4) Verify row in Postgres
-docker exec -it postgres psql -U postgres -d mydb -c "SELECT * FROM events_raw ORDER BY id DESC LIMIT 5;"
+```text
+POST /emit
+    |
+    v
+FastAPI --> Kafka: events --> primary worker --> PostgreSQL: events_raw
+                                  |
+                      invalid event / DB failure
+                                  |
+                  +---------------+---------------+
+                  |                               |
+             invalid input                  write failure
+                  |                               |
+                  v                               v
+         transactions.dlq                 transactions.retry
+                                                  |
+                                                  v
+                                           retry consumer
+                                             /       \
+                                           success   retry limit exceeded
+                                             |               |
+                                             v               v
+                                         PostgreSQL    transactions.dlq
 ```
 
-- **API:** http://localhost:8000 (health: http://localhost:8000/health)  
-- **Worker:** runs in background; no port.  
-- **db-init** applies `database/schema.sql` once so `events_raw` exists before the worker starts.
+Processing is designed for **at-least-once delivery with idempotent database inserts**, not exactly-once end-to-end delivery. The local Kafka configuration uses a single broker and is not highly available.
 
-## Kafka retry/DLQ pipeline
+## Technology
 
-The worker now publishes failed insert attempts to `transactions.retry` (with `retry_count`, `error_type`, `original_topic`, `next_retry_at`, etc.) and calculates exponential backoff (`next_retry = min( RETRY_DELAY_BASE_SECONDS * 2^(retry-1), ...)`). A standalone `services.worker.retry_consumer` reads the retry topic, waits until `next_retry_at` is reached (without busy looping), and either retries the insert or demotes to `transactions.dlq` after three attempts. Run `python -m services.worker.retry_consumer` alongside the main worker and ensure `transactions.retry` and `transactions.dlq` exist in Kafka; monitor the retry-attempt logs for timing/aging of each envelope.
+| Layer | Current implementation |
+| --- | --- |
+| HTTP API | Python 3.12, FastAPI, Pydantic |
+| Event streaming | Apache Kafka (Confluent Platform 7.5), ZooKeeper |
+| Consumers | Python, kafka-python |
+| Persistence | PostgreSQL 15, psycopg, JSONB |
+| Container environment | Docker Compose |
+| Logging | structlog |
+| Local tooling | Kafka UI, Redis/RedisInsight, Prometheus, Grafana |
+| Testing and CI | pytest, GitHub Actions |
 
-Structured logging is enabled via `structlog`, so all services emit JSON-friendly records (`event_id`, `request_id`, etc.) to make tracing and observability easier when you add Prometheus/Grafana drivers later.
+## Quick start — **new local installations only**
 
----
+**Prerequisites:** Docker Desktop with Compose, and a terminal. The steps below initialize a fresh development stack. If you already have Kafka/ZooKeeper data, **read the upgrade warning in the next section before recreating any services**.
 
-## Option B: Run API + Worker on host (macOS)
+1. Copy the environment template and replace placeholder passwords and API key:
 
-Run these in order (from project root). Start Docker for Kafka + Postgres only; run API and worker locally.
+   ```bash
+   cp .env.example .env
+   ```
+
+   Set `API_KEY` to a long random value in `.env`; the example value is not a secure credential.
+
+2. Build and start the core services:
+
+   ```bash
+   docker compose up -d --build postgres zookeeper kafka db-init api worker retry_consumer
+   docker compose ps
+   ```
+
+3. Ensure the Kafka topics exist (the local broker also has auto-creation enabled):
+
+   ```bash
+   docker compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic events --partitions 1 --replication-factor 1
+   docker compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic transactions.retry --partitions 1 --replication-factor 1
+   docker compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic transactions.dlq --partitions 1 --replication-factor 1
+   ```
+
+4. Submit a test event. Replace `YOUR_API_KEY` with the value configured in `.env`:
+
+   ```bash
+   curl -i -X POST http://localhost:8000/emit \
+     -H "Content-Type: application/json" \
+     -H "X-API-Key: YOUR_API_KEY" \
+     -d '{"event_type":"order.created","payload":{"order_id":"demo-001"}}'
+   ```
+
+   A successful request returns `status: "ok"` and an `event_id`. API health: http://localhost:8000/health.
+
+5. Verify the persisted event (if you changed `POSTGRES_USER` or `POSTGRES_DB` in `.env`, substitute those values):
+
+   ```bash
+   docker compose exec -T postgres psql -U postgres -d mydb -c "SELECT event_id, event_type, created_at FROM events_raw ORDER BY id DESC LIMIT 5;"
+   ```
+
+   Inspect the processing logs with `docker compose logs --tail=100 worker retry_consumer`.
+
+Optional tools can be started individually:
 
 ```bash
-# 1) Start Docker (infra only; or use full stack from Option A and skip starting api/worker locally)
-docker compose up -d
+docker compose up -d kafka-ui
+# Additional local tools, if needed:
+docker compose up -d redis redisinsight prometheus grafana
+```
 
-# 2) Create Kafka topic "events"
-docker exec kafka kafka-topics --create --topic events --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+| Local interface | URL |
+| --- | --- |
+| FastAPI health | http://localhost:8000/health |
+| FastAPI interactive docs | http://localhost:8000/docs |
+| Kafka UI (optional) | http://localhost:8080 |
+| RedisInsight (optional) | http://localhost:8001 |
+| Prometheus (optional) | http://localhost:9090 |
+| Grafana (optional) | http://localhost:3000 |
 
-# 3) Create table events_raw (if not using db-init)
-docker exec -i postgres psql -U postgres -d mydb -f - < database/schema.sql
+The optional tooling is intended for local development; do not expose these ports or the PLAINTEXT Kafka listener to untrusted networks.
 
-# 4) Venv + install deps
+## Important: ZooKeeper/Kafka upgrade safety
+
+**Existing initialized stacks must not be upgraded blindly.**
+
+The EOP-005 Compose changes add named volumes for both `/var/lib/zookeeper/data` and `/var/lib/zookeeper/log` while keeping Kafka's `kafka_data` volume. Changing the storage source **does not automatically migrate existing ZooKeeper metadata**. Retaining the previous Kafka log metadata while initializing a new ZooKeeper state can prevent the broker from starting with `InconsistentClusterIdException`.
+
+Before applying these Compose changes to an existing stack:
+
+- Inventory the **existing** ZooKeeper container mounts and source volume contents; identify both data and transaction-log sources.
+- Back up Kafka and ZooKeeper state, and plan a controlled maintenance window.
+- Preserve and migrate both ZooKeeper directories, or use a separately documented **intentional fresh-stack initialization** procedure.
+- Rehearse the migration on a disposable copy, verify consistent cluster identities, and then verify Kafka topics, consumer groups, and event processing.
+- **Never** use `docker compose down -v`, delete `kafka_data`, or remove `meta.properties` as a troubleshooting shortcut.
+
+A tested migration procedure is **not yet included** in this repository. Track this release blocker in [draft PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1). The fresh-install instructions above are not a migration procedure.
+
+## Run tests
+
+For Python 3.12 on the host:
+
+```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-
-# 5) Run worker (in this terminal; leave it running)
-POSTGRES_DB=mydb python -m services.worker.worker
-
-# In a second terminal (with .venv activated):
-# 6) Run API
-cd services/api && uvicorn main:app --reload --host 0.0.0.0 --port 8000
-
-# 7) Test: emit an event
-curl -s -X POST http://localhost:8000/emit \
-  -H "Content-Type: application/json" \
-  -d '{"event_type": "user_signup", "payload": {"user_id": "123", "email": "a@b.com"}}'
-
-# 8) Verify row in Postgres
-docker exec -it postgres psql -U postgres -d mydb -c "SELECT * FROM events_raw ORDER BY id DESC LIMIT 5;"
+python -m pip install -r requirements.txt
+python -m pytest -q
 ```
 
-Expected: step 7 returns `{"status":"ok","event_id":"<uuid>"}`; step 8 shows one row.
+Or run the full suite with the Docker test runner:
 
----
-
-## Environment variables (defaults)
-
-| Variable | Default | Used by |
-|----------|---------|---------|
-| `KAFKA_BOOTSTRAP` | `localhost:9092` | API, Worker |
-| `KAFKA_TOPIC` | `events` | API, Worker |
-| `KAFKA_GROUP` | `events-worker` | Worker |
-| `API_KEY` | empty (disabled) | API (`/emit` auth) |
-| `RATE_LIMIT_WINDOW_SECONDS` | `60` | API |
-| `RATE_LIMIT_MAX_REQUESTS` | `120` | API |
-| `POSTGRES_HOST` | `localhost` | Worker |
-| `POSTGRES_PORT` | `5432` | Worker |
-| `POSTGRES_DB` | `postgres` | Worker |
-| `POSTGRES_USER` | `postgres` | Worker |
-| `POSTGRES_PASSWORD` | `postgres` | Worker |
-
-If your Compose uses database `mydb`, set `POSTGRES_DB=mydb` when running the worker.
-
----
-
-## Troubleshooting Kafka
-
-If the API or worker cannot connect to Kafka (e.g. "NoBrokersAvailable" or timeout), check:
-
-1. **Advertised listeners**  
-   From the host (your Mac), clients must use the same host/port that Kafka advertises. This Compose uses `PLAINTEXT://localhost:9092`, so `KAFKA_BOOTSTRAP=localhost:9092` is correct. If you changed the Compose to use another host/port, set `KAFKA_BOOTSTRAP` to that.
-
-2. **Test Kafka from inside the container**  
-   Producer (type a JSON line and press Enter; Ctrl+C to exit):
-
-   ```bash
-   docker exec -it kafka kafka-console-producer --bootstrap-server localhost:9092 --topic events
-   ```
-
-   Consumer (in another terminal):
-
-   ```bash
-   docker exec -it kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic events --from-beginning
-   ```
-
-   If producer/consumer work inside the container but the API on your Mac cannot connect, the broker is likely advertising an address that is not reachable from the host; keep `PLAINTEXT://localhost:9092` for local development.
-
----
-
-## Project layout
-
+```bash
+docker compose run --build --rm test-runner
 ```
+
+Local validation for EOP-005 reported **53 passing tests** in both environments; GitHub Actions also passed for the feature branch. These are point-in-time results, not a guarantee for future changes.
+
+## Configuration
+
+The root `.env.example` includes database credentials, the optional `API_KEY`, API rate limiting, and Grafana credentials. Most Docker service connection values are defined in `docker-compose.yml`.
+
+| Setting | Purpose |
+| --- | --- |
+| `API_KEY` | Optional shared key for `POST /emit` via `X-API-Key`; **not tenant authentication** |
+| `RATE_LIMIT_WINDOW_SECONDS`, `RATE_LIMIT_MAX_REQUESTS` | In-process, client-IP-based API throttling |
+| `POSTGRES_*` | PostgreSQL connection settings |
+| `KAFKA_BOOTSTRAP`, `KAFKA_TOPIC`, `KAFKA_GROUP` | Broker, input topic, and consumer group |
+| `KAFKA_RETRY_TOPIC`, `KAFKA_DLQ_TOPIC` | Retry and dead-letter topics |
+| `RETRY_LIMIT`, `RETRY_DELAY_BASE_SECONDS` | Retry count and exponential-backoff base |
+
+The API key is optional in the current development implementation; if unset, `/emit` is not protected by that key. Rate limiting is in-memory and does not provide distributed enforcement.
+
+## Repository guide
+
+```text
 services/
-  api/
-    main.py          # FastAPI, POST /emit → Kafka
-    Dockerfile
-  worker/
-    worker.py        # Kafka consumer → Postgres
-    Dockerfile
-database/
-  schema.sql         # events_raw table
-docker-compose.yml   # Postgres, Kafka, api, worker, db-init, ...
-requirements.txt
-README.md
+  api/main.py                 # FastAPI ingestion
+  worker/common.py            # Kafka/PostgreSQL factories, event validation, quarantine
+  worker/worker.py             # Primary consumer
+  worker/retry_consumer.py    # Retry consumer and DLQ routing
+  tests/Dockerfile            # Container-based pytest runner
+database/schema.sql           # events_raw table and unique event_id index
+tests/                        # API, worker, retry/DLQ, quarantine and ack tests
+docker-compose.yml            # Local service orchestration
+.env.example                  # Development configuration template
+.github/workflows/ci.yml      # CI tests and image builds
+QUICK-START.md                # Additional local infrastructure notes
 ```
+
+## Roadmap
+
+| Milestone | Scope | State |
+| --- | --- | --- |
+| EOP-001–004 | End-to-end processing, idempotency, retry/DLQ, recovery validation | Implemented in development |
+| EOP-005 | Poison-message quarantine, acknowledgement safety, reliability tests | Draft PR; deployment migration review open |
+| EOP-006 | Organizations, authentication, roles, tenant isolation | Planned |
+| EOP-007 | Tenant-scoped ingestion and event/failure APIs | Planned |
+| Later | Next.js operations dashboard, controlled replay, audit trail, alerts and AI copilot | Planned |
+
+**Do not treat the future SaaS features as shipped functionality.** See [PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1) for the current reliability review.
+
+## Project maturity
+
+This repository is currently a **development and learning implementation** of a resilient event-processing backend. Multi-tenancy, tenant-aware authorization, production secret management, deployment hardening, disaster-recovery procedures, and operational controls are incomplete. Avoid processing sensitive or production customer data until those controls are implemented and verified.
