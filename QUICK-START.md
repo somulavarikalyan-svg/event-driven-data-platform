@@ -14,20 +14,41 @@
 
 ---
 
-## 📦 Step 1: Start All Services
+## 📦 Step 1: Fresh Install Only
+
+This quick start is for a new local stack with no existing Kafka data. If this
+project already has Kafka/ZooKeeper data, do not run `up` until you have
+discovered the existing volume names and validated matching cluster IDs. See
+[ZOOKEEPER-VOLUME-MIGRATION.md](./ZOOKEEPER-VOLUME-MIGRATION.md).
+
+Copy `.env.example` to `.env`. Confirm `ZOOKEEPER_DATA_VOLUME` and
+`ZOOKEEPER_LOG_VOLUME`, then provision those exact external volumes before
+starting Compose. With the example defaults:
+
+```bash
+cp .env.example .env
+docker volume create event-driven-data-platform_zookeeper_data
+docker volume create event-driven-data-platform_zookeeper_log
+```
+
+External volumes prevent Compose from silently creating empty replacements if
+the configured volume names are missing. They do not prove that the contents
+match Kafka's persisted cluster ID.
+
+## 📦 Step 2: Start All Services
 
 Open your terminal in the project directory and run:
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
 **What this does:**
 - `up` - Starts all services
 - `-d` - Runs in detached mode (background)
 - Downloads images if not already present (first time takes a few minutes)
-- Creates containers, networks, and volumes
-- Starts all 7 services
+- Creates containers, networks, and non-external volumes
+- Uses the pre-provisioned ZooKeeper external volumes
 
 **Expected output:**
 ```
@@ -47,12 +68,12 @@ Creating redisinsight ... done
 
 ---
 
-## ✅ Step 2: Verify Services Are Running
+## ✅ Step 3: Verify Services Are Running
 
 Check status of all containers:
 
 ```bash
-docker-compose ps
+docker compose ps
 ```
 
 **Expected output:**
@@ -110,14 +131,14 @@ grafana         grafana/grafana:latest             Up (healthy)
 
 ### View all logs:
 ```bash
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ### View logs for specific service:
 ```bash
-docker-compose logs -f kafka
-docker-compose logs -f postgres
-docker-compose logs -f grafana
+docker compose logs -f kafka
+docker compose logs -f postgres
+docker compose logs -f grafana
 ```
 
 **Press `Ctrl+C` to exit log view**
@@ -128,19 +149,19 @@ docker-compose logs -f grafana
 
 ### Stop all services (keeps data):
 ```bash
-docker-compose stop
+docker compose stop
 ```
 
 ### Stop and remove containers (keeps data):
 ```bash
-docker-compose down
+docker compose down
 ```
 
-### Stop and remove everything including data:
-```bash
-docker-compose down -v
-```
-⚠️ **Warning**: This deletes all data in volumes!
+There is no safe one-command data reset for an initialized Kafka/ZooKeeper
+stack. In particular, do not use `docker compose down -v` or
+`docker system prune --volumes`: Kafka's `kafka_data` may be removed while
+external ZooKeeper volumes remain. Follow the [migration runbook](./ZOOKEEPER-VOLUME-MIGRATION.md)
+before any recovery or fresh-cluster operation.
 
 ---
 
@@ -148,18 +169,18 @@ docker-compose down -v
 
 ### Restart a specific service:
 ```bash
-docker-compose restart kafka
-docker-compose restart postgres
+docker compose restart kafka
+docker compose restart postgres
 ```
 
 ### Restart all services:
 ```bash
-docker-compose restart
+docker compose restart
 ```
 
 ### Rebuild and restart (if you change config):
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 
 ### View resource usage:
@@ -268,22 +289,11 @@ lsof -i :3000  # Grafana
 ```bash
 # Clean up unused Docker resources
 docker system prune -a
-
-# Remove specific volumes (careful!)
-docker volume rm [volume-name]
 ```
 
-### Reset everything:
-```bash
-# Stop and remove everything
-docker-compose down -v
-
-# Remove all unused Docker resources
-docker system prune -a --volumes
-
-# Start fresh
-docker-compose up -d
-```
+Do not use `docker system prune --volumes` or manually remove Kafka/ZooKeeper
+volumes as a routine reset. For intentional fresh-cluster initialization,
+first export any needed data and follow the migration runbook.
 
 ---
 

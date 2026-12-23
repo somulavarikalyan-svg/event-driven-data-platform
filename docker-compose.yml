@@ -263,7 +263,11 @@ volumes:
   postgres_data:
   kafka_data:
   zookeeper_data:
+    external: true
+    name: ${ZOOKEEPER_DATA_VOLUME:-event-driven-data-platform_zookeeper_data}
   zookeeper_log:
+    external: true
+    name: ${ZOOKEEPER_LOG_VOLUME:-event-driven-data-platform_zookeeper_log}
   redis_data:
   redisinsight_data:
   prometheus_data:

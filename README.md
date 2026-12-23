@@ -4,7 +4,7 @@
 
 EventOps AI is being developed as a multi-tenant event operations SaaS. The current repository implements the backend ingestion and processing foundation; the organization model, tenant isolation, web dashboard, and AI copilot are **planned, not yet implemented**.
 
-> **Status:** EOP-005 backend reliability improvements are under review in [draft PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1). This is a development environment, **not a production-ready multi-tenant service**.
+> **Status:** EOP-005 reliability work is merged in [PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1). Deployment safety guidance is documented below. This is a development environment, **not a production-ready multi-tenant service**.
 
 ## What works today
 
@@ -69,14 +69,25 @@ Processing is designed for **at-least-once delivery with idempotent database ins
 
    Set `API_KEY` to a long random value in `.env`; the example value is not a secure credential.
 
-2. Build and start the core services:
+2. Provision the externally managed ZooKeeper volumes using the exact names in
+   `.env` (the defaults below are safe for this new local project):
+
+   ```bash
+   docker volume create event-driven-data-platform_zookeeper_data
+   docker volume create event-driven-data-platform_zookeeper_log
+   ```
+
+   If you changed `ZOOKEEPER_DATA_VOLUME` or `ZOOKEEPER_LOG_VOLUME`, create
+   those exact volume names instead.
+
+3. Build and start the core services:
 
    ```bash
    docker compose up -d --build postgres zookeeper kafka db-init api worker retry_consumer
    docker compose ps
    ```
 
-3. Ensure the Kafka topics exist (the local broker also has auto-creation enabled):
+4. Ensure the Kafka topics exist (the local broker also has auto-creation enabled):
 
    ```bash
    docker compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic events --partitions 1 --replication-factor 1
@@ -84,7 +95,7 @@ Processing is designed for **at-least-once delivery with idempotent database ins
    docker compose exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic transactions.dlq --partitions 1 --replication-factor 1
    ```
 
-4. Submit a test event. Replace `YOUR_API_KEY` with the value configured in `.env`:
+5. Submit a test event. Replace `YOUR_API_KEY` with the value configured in `.env`:
 
    ```bash
    curl -i -X POST http://localhost:8000/emit \
@@ -95,7 +106,7 @@ Processing is designed for **at-least-once delivery with idempotent database ins
 
    A successful request returns `status: "ok"` and an `event_id`. API health: http://localhost:8000/health.
 
-5. Verify the persisted event (if you changed `POSTGRES_USER` or `POSTGRES_DB` in `.env`, substitute those values):
+6. Verify the persisted event (if you changed `POSTGRES_USER` or `POSTGRES_DB` in `.env`, substitute those values):
 
    ```bash
    docker compose exec -T postgres psql -U postgres -d mydb -c "SELECT event_id, event_type, created_at FROM events_raw ORDER BY id DESC LIMIT 5;"
@@ -128,15 +139,22 @@ The optional tooling is intended for local development; do not expose these port
 
 The EOP-005 Compose changes add named volumes for both `/var/lib/zookeeper/data` and `/var/lib/zookeeper/log` while keeping Kafka's `kafka_data` volume. Changing the storage source **does not automatically migrate existing ZooKeeper metadata**. Retaining the previous Kafka log metadata while initializing a new ZooKeeper state can prevent the broker from starting with `InconsistentClusterIdException`.
 
-Before applying these Compose changes to an existing stack:
+ZooKeeper volumes are externally managed and explicitly named. Compose now
+fails if either configured volume is missing; it does not migrate or validate
+the metadata inside a volume. External volumes are a missing-volume guard, not
+a cluster-identity guarantee.
+
+Before deploying to an existing stack:
 
 - Inventory the **existing** ZooKeeper container mounts and source volume contents; identify both data and transaction-log sources.
-- Back up Kafka and ZooKeeper state, and plan a controlled maintenance window.
-- Preserve and migrate both ZooKeeper directories, or use a separately documented **intentional fresh-stack initialization** procedure.
-- Rehearse the migration on a disposable copy, verify consistent cluster identities, and then verify Kafka topics, consumer groups, and event processing.
+- Discover the named volume values using `docker compose config` and inspect them with `docker volume inspect`; do not assume project defaults.
+- Back up Kafka and both ZooKeeper directories consistently during a controlled maintenance window.
+- Rehearse the restore on disposable copies. Verify the ZooKeeper `/cluster/id` equals the Kafka `meta.properties` `cluster.id` before starting Kafka.
+- Verify broker health, topics, consumer groups/offsets, lag, and synthetic event processing after recovery.
+- Upgrades from legacy anonymous ZooKeeper volumes are unsupported unless the exact old data and transaction-log volumes are identified, copied, and pass the disposable-clone checks in the [ZooKeeper volume migration runbook](./ZOOKEEPER-VOLUME-MIGRATION.md).
 - **Never** use `docker compose down -v`, delete `kafka_data`, or remove `meta.properties` as a troubleshooting shortcut.
 
-A tested migration procedure is **not yet included** in this repository. Track this release blocker in [draft PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1). The fresh-install instructions above are not a migration procedure.
+Fresh-install volume provisioning is documented above. If no matching ZooKeeper state or consistent backup exists, do not deploy the Compose change to that initialized installation.
 
 ## Run tests
 
@@ -194,12 +212,12 @@ QUICK-START.md                # Additional local infrastructure notes
 | Milestone | Scope | State |
 | --- | --- | --- |
 | EOP-001–004 | End-to-end processing, idempotency, retry/DLQ, recovery validation | Implemented in development |
-| EOP-005 | Poison-message quarantine, acknowledgement safety, reliability tests | Draft PR; deployment migration review open |
+| EOP-005 | Poison-message quarantine, acknowledgement safety, reliability tests | Merged in PR #1; legacy-volume upgrade requires verified migration |
 | EOP-006 | Organizations, authentication, roles, tenant isolation | Planned |
 | EOP-007 | Tenant-scoped ingestion and event/failure APIs | Planned |
 | Later | Next.js operations dashboard, controlled replay, audit trail, alerts and AI copilot | Planned |
 
-**Do not treat the future SaaS features as shipped functionality.** See [PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1) for the current reliability review.
+**Do not treat the future SaaS features as shipped functionality.** See [PR #1](https://github.com/somulavarikalyan-svg/event-driven-data-platform/pull/1) for the merged reliability work.
 
 ## Project maturity
 
