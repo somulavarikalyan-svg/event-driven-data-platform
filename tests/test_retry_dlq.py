@@ -7,6 +7,9 @@ import pytest
 from kafka.errors import KafkaTimeoutError
 
 from services.worker import retry_consumer, worker
+from services.shared.tenancy import sign_tenant_event, validate_tenant_event
+
+TEST_TENANT_SIGNING_SECRET = "test-tenant-signing-secret-for-tests-32"
 
 
 def run_consumer(
@@ -61,6 +64,9 @@ def run_consumer(
         lambda: SimpleNamespace(connect=lambda: None),
     )
     monkeypatch.setattr(module, "get_kafka_producer", lambda: FakeProducer())
+    monkeypatch.setattr(
+        module, "TENANT_EVENT_SIGNING_SECRET", TEST_TENANT_SIGNING_SECRET
+    )
 
     return actions, published, repository
 
@@ -68,12 +74,13 @@ def run_consumer(
 def make_event(event_id="evt-retry-1", **overrides):
     event = {
         "event_id": event_id,
+        "organization_id": "d789a8e8-7932-4c8d-b8bd-d2559d85d663",
         "event_type": "order.created",
         "created_at": "2026-12-22T00:00:00+00:00",
         "payload": {"order_id": "order-1"},
     }
     event.update(overrides)
-    return event
+    return sign_tenant_event(event, TEST_TENANT_SIGNING_SECRET)
 
 
 def test_worker_routes_database_failure_to_retry_topic(monkeypatch):
@@ -94,6 +101,8 @@ def test_worker_routes_database_failure_to_retry_topic(monkeypatch):
     assert target_topic == worker.KAFKA_RETRY_TOPIC
     assert retry_event["retry_count"] == 1
     assert retry_event["error_type"] == "OperationalError"
+    assert retry_event["organization_id"] == make_event()["organization_id"]
+    assert validate_tenant_event(retry_event, TEST_TENANT_SIGNING_SECRET) is None
 
 
 def test_retry_consumer_recovers_event_and_commits(monkeypatch):
@@ -131,6 +140,8 @@ def test_retry_consumer_sends_exhausted_event_to_dlq(monkeypatch):
     target_topic, dlq_event = published[0]
     assert target_topic == retry_consumer.KAFKA_DLQ_TOPIC
     assert dlq_event["retry_count"] == retry_consumer.RETRY_LIMIT + 1
+    assert dlq_event["organization_id"] == make_event()["organization_id"]
+    assert validate_tenant_event(dlq_event, TEST_TENANT_SIGNING_SECRET) is None
 
 
 @pytest.mark.parametrize(

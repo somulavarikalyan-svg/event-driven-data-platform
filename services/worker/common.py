@@ -2,11 +2,11 @@
 import base64
 import json
 from datetime import datetime, timezone, timedelta
-from typing import Callable
+from typing import Any, Callable, Protocol, cast
 
 import psycopg
 from kafka import KafkaConsumer, KafkaProducer
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 
 MAX_QUARANTINE_MESSAGE_BYTES = 4096
@@ -50,29 +50,47 @@ class PostgresConnectionFactory:
         self._user = user
         self._password = password
 
-    def connect(self) -> psycopg.Connection:
-        return psycopg.connect(
-            host=self._host,
-            port=self._port,
-            dbname=self._db,
-            user=self._user,
-            password=self._password,
-            row_factory=dict_row,
+    def connect(self) -> psycopg.Connection[DictRow]:
+        return cast(
+            psycopg.Connection[DictRow],
+            psycopg.connect(
+                host=self._host,
+                port=self._port,
+                dbname=self._db,
+                user=self._user,
+                password=self._password,
+                row_factory=cast(Any, dict_row),
+            ),
         )
 
 
-class EventRepository:
-    def __init__(self, connection_factory: Callable[[], psycopg.Connection]):
-        self._connection_factory = connection_factory
-        self._conn: psycopg.Connection | None = None
+class EventConnection(Protocol):
+    @property
+    def closed(self) -> bool: ...
 
-    def _ensure_connection(self) -> psycopg.Connection:
+    def cursor(self) -> Any: ...
+
+    def commit(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class EventRepository:
+    def __init__(
+        self,
+        connection_factory: Callable[[], EventConnection],
+    ):
+        self._connection_factory = connection_factory
+        self._conn: EventConnection | None = None
+
+    def _ensure_connection(self) -> EventConnection:
         if self._conn is None or self._conn.closed:
             self._conn = self._connection_factory()
         return self._conn
 
     def insert_event(
         self,
+        organization_id: str,
         event_id: str,
         event_type: str,
         payload: dict,
@@ -82,11 +100,18 @@ class EventRepository:
         with conn.cursor() as cur:
             cur.execute(
                 """
-            INSERT INTO events_raw (event_id, event_type, payload, created_at)
-            VALUES (%s, %s, %s, %s::timestamptz)
-            ON CONFLICT (event_id) DO NOTHING
+            INSERT INTO events_raw
+                (organization_id, event_id, event_type, payload, created_at)
+            VALUES (%s, %s, %s, %s, %s::timestamptz)
+            ON CONFLICT (organization_id, event_id) DO NOTHING
             """,
-                (event_id, event_type, Jsonb(payload), created_at),
+                (
+                    organization_id,
+                    event_id,
+                    event_type,
+                    Jsonb(payload),
+                    created_at,
+                ),
             )
             inserted = cur.rowcount == 1
         conn.commit()
@@ -194,6 +219,7 @@ def build_retry_payload(
     next_retry_at: str,
 ) -> dict:
     return {
+        "organization_id": event.get("organization_id"),
         "event_id": event.get("event_id"),
         "event_type": event.get("event_type"),
         "payload": event.get("payload", {}),
