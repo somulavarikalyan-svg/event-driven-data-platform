@@ -57,20 +57,25 @@ class FakeCursor:
         return False
 
     def execute(self, query, params):
-        assert "ON CONFLICT (event_id) DO NOTHING" in query
-        assert params[0] == "evt-1"
+        assert "ON CONFLICT (organization_id, event_id) DO NOTHING" in query
+        assert params[0] == "org-1"
+        assert params[1] == "evt-1"
 
 
 class FakeConn:
     def __init__(self, rowcount):
         self.rowcount = rowcount
         self.committed = False
+        self.closed = False
 
     def cursor(self):
         return FakeCursor(self.rowcount)
 
     def commit(self):
         self.committed = True
+
+    def close(self):
+        self.closed = True
 
 
 def test_process_message_invalid_json_returns_none():
@@ -81,6 +86,7 @@ def test_insert_event_reports_inserted_true():
     conn = FakeConn(rowcount=1)
     repo = EventRepository(lambda: conn)
     inserted = repo.insert_event(
+        organization_id="org-1",
         event_id="evt-1",
         event_type="signup",
         payload={"a": 1},
@@ -94,6 +100,7 @@ def test_insert_event_reports_inserted_false_for_duplicate():
     conn = FakeConn(rowcount=0)
     repo = EventRepository(lambda: conn)
     inserted = repo.insert_event(
+        organization_id="org-1",
         event_id="evt-1",
         event_type="signup",
         payload={"a": 1},

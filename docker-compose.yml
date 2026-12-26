@@ -89,14 +89,21 @@ services:
       postgres:
         condition: service_healthy
     volumes:
-      - ./database/schema.sql:/schema.sql:ro
+      - ./database:/database:ro
     environment:
       PGHOST: postgres
       PGPORT: "5432"
       PGDATABASE: ${POSTGRES_DB:-mydb}
       PGUSER: ${POSTGRES_USER:-postgres}
       PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    command: ["psql", "-f", "/schema.sql"]
+    command:
+      - sh
+      - -ec
+      - |
+        psql -v ON_ERROR_STOP=1 -f /database/schema.sql
+        for migration in /database/migrations/[0-9][0-9][0-9]_*.sql; do
+          psql -v ON_ERROR_STOP=1 -f "$$migration"
+        done
     networks:
       - data-network
     restart: "no"
@@ -108,13 +115,21 @@ services:
       dockerfile: services/api/Dockerfile
     container_name: api
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
-      - kafka
+      kafka:
+        condition: service_started
+      db-init:
+        condition: service_completed_successfully
     environment:
       KAFKA_BOOTSTRAP: kafka:29092
       KAFKA_TOPIC: events
-      API_KEY: ${API_KEY:-}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-mydb}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      TENANT_EVENT_SIGNING_SECRET: ${TENANT_EVENT_SIGNING_SECRET:-}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
       RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-120}
     networks:
@@ -133,9 +148,10 @@ services:
       dockerfile: services/worker/Dockerfile
     container_name: worker
     depends_on:
-      - kafka
-      - postgres
-      - db-init
+      kafka:
+        condition: service_started
+      db-init:
+        condition: service_completed_successfully
     environment:
       KAFKA_BOOTSTRAP: kafka:29092
       KAFKA_TOPIC: events
@@ -145,6 +161,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mydb}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      TENANT_EVENT_SIGNING_SECRET: ${TENANT_EVENT_SIGNING_SECRET:-}
     networks:
       - data-network
     restart: unless-stopped
@@ -155,8 +172,10 @@ services:
       dockerfile: services/worker/Dockerfile
     container_name: retry-consumer
     depends_on:
-      - kafka
-      - postgres
+      kafka:
+        condition: service_started
+      db-init:
+        condition: service_completed_successfully
     command: ["python", "-m", "services.worker.retry_consumer"]
     environment:
       KAFKA_BOOTSTRAP: kafka:29092
@@ -169,6 +188,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mydb}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      TENANT_EVENT_SIGNING_SECRET: ${TENANT_EVENT_SIGNING_SECRET:-}
       RETRY_LIMIT: ${RETRY_LIMIT:-3}
       RETRY_DELAY_BASE_SECONDS: ${RETRY_DELAY_BASE_SECONDS:-5}
     networks:

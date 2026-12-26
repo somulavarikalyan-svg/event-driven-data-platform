@@ -22,6 +22,7 @@ from services.worker.common import (
     quarantine_message,
     validate_event,
 )
+from services.shared.tenancy import sign_tenant_event, validate_tenant_event
 
 structlog.configure(
     processors=[
@@ -53,6 +54,7 @@ POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
 POSTGRES_DB = os.getenv("POSTGRES_DB", "postgres")
 POSTGRES_USER = os.getenv("POSTGRES_USER", "postgres")
 POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "postgres")
+TENANT_EVENT_SIGNING_SECRET = os.getenv("TENANT_EVENT_SIGNING_SECRET", "")
 
 
 @lru_cache(maxsize=1)
@@ -96,11 +98,16 @@ def schedule_retry_or_dlq(producer, event: dict, error_type: str):
         KAFKA_RETRY_TOPIC,
         next_retry_at,
     )
-    producer.send(target_topic, value=payload).get()
+    signed_payload = sign_tenant_event(payload, TENANT_EVENT_SIGNING_SECRET)
+    producer.send(target_topic, value=signed_payload).get()
     return target_topic, next_retry, next_retry_at
 
 
 def main():
+    if len(TENANT_EVENT_SIGNING_SECRET.encode("utf-8")) < 32:
+        logger.error("tenant_event_signing_secret_missing_or_too_short")
+        sys.exit(1)
+
     logger.info(
         "starting_retry_consumer",
         bootstrap=KAFKA_BOOTSTRAP,
@@ -127,13 +134,22 @@ def main():
 
     for message in consumer:
         payload, reason_code = parse_message(message.value)
-        if reason_code is None:
+        if payload is None and reason_code is None:
+            reason_code = "invalid_event_shape"
+        if payload is not None and reason_code is None:
             reason_code = validate_event(payload, retry_message=True)
-        if reason_code is not None:
-            quarantine_message(producer, KAFKA_DLQ_TOPIC, message, reason_code)
+        if payload is not None and reason_code is None:
+            reason_code = validate_tenant_event(
+                payload, TENANT_EVENT_SIGNING_SECRET
+            )
+        if reason_code is not None or payload is None:
+            quarantine_reason = reason_code or "invalid_event_shape"
+            quarantine_message(
+                producer, KAFKA_DLQ_TOPIC, message, quarantine_reason
+            )
             logger.warning(
                 "retry_event_quarantined",
-                reason_code=reason_code,
+                reason_code=quarantine_reason,
                 topic=message.topic,
                 partition=message.partition,
                 offset=message.offset,
@@ -186,7 +202,13 @@ def main():
         )
 
         try:
-            inserted = repository.insert_event(event_id, event_type, pl, created_at)
+            inserted = repository.insert_event(
+                payload["organization_id"],
+                event_id,
+                event_type,
+                pl,
+                created_at,
+            )
             status = "inserted" if inserted else "duplicate"
             event_logger.info("retry_event_processed", status=status)
             consumer.commit()

@@ -7,6 +7,9 @@ import pytest
 from kafka.errors import KafkaTimeoutError
 
 from services.worker import retry_consumer, worker
+from services.shared.tenancy import sign_tenant_event
+
+TEST_TENANT_SIGNING_SECRET = "test-tenant-signing-secret-for-tests-32"
 
 
 @pytest.mark.parametrize(
@@ -30,12 +33,13 @@ def test_commit_only_after_publish_ack(
 ):
     actions = []
 
-    event = {
+    event = sign_tenant_event({
         "event_id": "evt-123",
+        "organization_id": "d789a8e8-7932-4c8d-b8bd-d2559d85d663",
         "event_type": "order.created",
         "created_at": "2026-12-22T00:00:00+00:00",
         "payload": {"order_id": "order-1"},
-    }
+    }, TEST_TENANT_SIGNING_SECRET)
 
     message = SimpleNamespace(
         topic=topic,
@@ -79,6 +83,9 @@ def test_commit_only_after_publish_ack(
     )
     monkeypatch.setattr(
         module, "get_kafka_producer", lambda: FakeProducer()
+    )
+    monkeypatch.setattr(
+        module, "TENANT_EVENT_SIGNING_SECRET", TEST_TENANT_SIGNING_SECRET
     )
 
     if publish_succeeds:
