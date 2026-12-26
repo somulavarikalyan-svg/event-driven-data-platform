@@ -134,14 +134,18 @@ export function EventsExplorer() {
           ) : undefined}
         </EventsTable>
         <div className="pagination">
-          <span role="status">
-            {total === undefined
-              ? "No workspace connected"
-              : total === 0
-                ? "0 events"
-                : data?.items.length
-                  ? `${filters.offset + 1}–${filters.offset + data.items.length} of ${total.toLocaleString()} events`
-                  : "No events on this page"}
+          <span role="status" aria-label="Event pagination status">
+            {!ready
+              ? "Connect a workspace to view events"
+              : query.isPending
+                ? "Loading event results…"
+                : query.error
+                  ? "Event results unavailable"
+                  : total === 0
+                    ? "0 events"
+                    : data?.items.length && total !== undefined
+                      ? `${filters.offset + 1}–${filters.offset + data.items.length} of ${total.toLocaleString()} events`
+                      : "No events on this page"}
           </span>
           <div className="flex flex-wrap items-center gap-3">
             <label htmlFor="page-size">Rows per page</label>

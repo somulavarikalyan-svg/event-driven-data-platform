@@ -26,6 +26,7 @@ export function useEvents(filters: EventFilters) {
     queryFn: ({ signal }) => api.list(session, filters, signal),
     enabled: !!member,
     retry: shouldRetry,
+    retryDelay: (attempt) => Math.min(250 * 2 ** attempt, 1000),
   });
 }
 export function useEventSummary(filters: EventFilters) {
@@ -41,6 +42,7 @@ export function useEventSummary(filters: EventFilters) {
     queryFn: ({ signal }) => api.summary(session, filters, signal),
     enabled: !!member,
     retry: shouldRetry,
+    retryDelay: (attempt) => Math.min(250 * 2 ** attempt, 1000),
   });
 }
 export function useEvent(id: string | null) {
@@ -55,5 +57,6 @@ export function useEvent(id: string | null) {
     queryFn: ({ signal }) => api.detail(session, id!, signal),
     enabled: !!member && !!id,
     retry: shouldRetry,
+    retryDelay: (attempt) => Math.min(250 * 2 ** attempt, 1000),
   });
 }

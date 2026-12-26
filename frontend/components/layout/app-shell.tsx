@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
@@ -83,7 +83,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const { setTheme, resolvedTheme } = useTheme();
   const session = useSession();
   const member = selectedMembership(session);
+  const memberships =
+    session.status === "authenticated" ? session.memberships : [];
+  const selectionInvalid = session.status === "authenticated" && !member;
   const client = useQueryClient();
+  useEffect(() => {
+    if (!selectionInvalid) return;
+    client.clear();
+  }, [client, selectionInvalid]);
   async function switchOrg(id: string) {
     if (
       session.status !== "authenticated" ||
@@ -153,35 +160,49 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Button
                   variant="ghost"
                   className="org-selector"
-                  disabled={!member}
+                  disabled={memberships.length === 0}
+                  aria-label={
+                    member?.name ||
+                    (memberships.length
+                      ? "Choose an organization"
+                      : "No available organization")
+                  }
                 >
                   <span className="org-avatar">
                     <Command size={16} />
                   </span>
                   <span className="truncate">
-                    {member?.name || "Select organization"}
+                    {member?.name ||
+                      (memberships.length
+                        ? "Choose an organization"
+                        : "No available organization")}
                   </span>
                   <ChevronsUpDown />
                 </Button>
               </Dropdown.Trigger>
               <Dropdown.Portal>
                 <Dropdown.Content className="dropdown-content" align="start">
-                  {session.status === "authenticated" &&
-                    session.memberships.map((m) => (
-                      <Dropdown.Item
-                        className="dropdown-item"
-                        key={m.organizationId}
-                        onSelect={() => void switchOrg(m.organizationId)}
-                      >
-                        {m.name}
-                        <span className="ml-auto text-xs text-muted-foreground">
-                          {m.role}
-                        </span>
-                      </Dropdown.Item>
-                    ))}
+                  {memberships.map((m) => (
+                    <Dropdown.Item
+                      className="dropdown-item"
+                      key={m.organizationId}
+                      onSelect={() => void switchOrg(m.organizationId)}
+                    >
+                      {m.name}
+                      <span className="ml-auto text-xs text-muted-foreground">
+                        {m.role}
+                      </span>
+                    </Dropdown.Item>
+                  ))}
                 </Dropdown.Content>
               </Dropdown.Portal>
             </Dropdown.Root>
+            {selectionInvalid && memberships.length === 0 && (
+              <span role="status" className="sr-only">
+                Your organization access changed. No organizations are
+                available.
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <span className="connection-badge hidden md:inline-flex">
