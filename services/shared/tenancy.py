@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -327,6 +328,8 @@ def validate_tenant_event(event: dict, signing_secret: str) -> str | None:
     signature = event.get("_tenant_signature")
     if not isinstance(signature, str):
         return "missing_tenant_signature"
+    if re.fullmatch(r"[0-9a-f]{64}", signature) is None:
+        return "invalid_tenant_signature"
 
     unsigned_event = dict(event)
     unsigned_event.pop("_tenant_signature", None)
